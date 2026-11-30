@@ -54,19 +54,38 @@ enum Setup {
         Bundle.main.resourceURL!.appendingPathComponent("whisper-assets", isDirectory: true)
     }
 
-    /// Готовит модель: есть ggml — сразу; нет — перегоняет из кэша Python-версии (MLX). Долго — звать не на main.
-    static func ensureModel(repo: String) throws -> URL {
+    /// Готовит модель: есть ggml — сразу; нет — перегоняет из кэша Hugging Face (MLX), а нет и там — сначала
+    /// качает в этот кэш (чистая машина: модель по умолчанию ещё никто не скачивал). Долго — звать не на main.
+    static func ensureModel(repo: String) async throws -> URL {
         let out = ggmlPath(for: repo)
         if fm.fileExists(atPath: out.path) { return out }
+        if MLXConverter.cachedModel(repo: repo) == nil {
+            log("Модель: \(repo) нет на диске — качаю с Hugging Face\(Catalog.sizeLabel(repo))…")
+            let t = Date()
+            try await Downloader.shared.fetch(repo)
+            log(String(format: "Модель: %@ скачана за %.0f с", repo, Date().timeIntervalSince(t)))
+        }
         guard let src = MLXConverter.cachedModel(repo: repo) else {
             throw NSError(domain: "Setup", code: 2, userInfo: [NSLocalizedDescriptionKey:
-                "модели \(repo) нет в кэше ~/.cache/huggingface — скачайте её в Python-версии (окно «Модели»)"])
+                "модель \(repo) скачана, но в кэше ~/.cache/huggingface не нашлась (нет config.json или весов)"])
         }
-        log("Модель: перегоняю \(repo) из кэша Python-версии (MLX → ggml)…")
+        log("Модель: перегоняю \(repo) из кэша Hugging Face (MLX → ggml)…")
         let t = Date()
         try MLXConverter.convert(modelDir: src, assets: assets, output: out)
         log(String(format: "Модель: готово за %.1f с — %@", Date().timeIntervalSince(t), out.lastPathComponent))
         return out
+    }
+
+    /// То же для режимов командной строки (--convert, --transcribe): ждёт на семафоре.
+    static func ensureModelBlocking(repo: String) throws -> URL {
+        final class Box: @unchecked Sendable { var result: Result<URL, Error> = .failure(NSError(domain: "Setup", code: 3)) }
+        let box = Box(), sem = DispatchSemaphore(value: 0)
+        Task.detached {
+            do { box.result = .success(try await ensureModel(repo: repo)) } catch { box.result = .failure(error) }
+            sem.signal()
+        }
+        sem.wait()
+        return try box.result.get()
     }
 
     // MARK: Python-версия

@@ -7,7 +7,7 @@ import MLXLLM
 import MLXLMCommon
 import Tokenizers
 
-/// LLM-чистка и стили на MLX — модели из кэша Python-версии (~/.cache/huggingface) как есть.
+/// LLM-чистка и стили на MLX — модели из кэша Hugging Face (~/.cache/huggingface) как есть; нет там — качает.
 /// Модель грузится по требованию и (галка unload_llm) выгружается после llm_idle_min минут простоя.
 final class Cleaner: @unchecked Sendable {
     struct Stats: Sendable { var genTokens = 0; var tps = 0.0; var ms = 0.0 }
@@ -27,9 +27,13 @@ final class Cleaner: @unchecked Sendable {
         loading = true
         lock.unlock()
         defer { lock.lock(); loading = false; lock.unlock() }
+        if MLXConverter.cachedModel(repo: repo) == nil {  // чистая машина: модель по умолчанию ещё не качали
+            log("Чистка: модели \(repo) нет на диске — качаю с Hugging Face\(Catalog.sizeLabel(repo))…")
+            try await Downloader.shared.fetch(repo)
+        }
         guard let dir = MLXConverter.cachedModel(repo: repo) else {
             throw NSError(domain: "Cleaner", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                "модели чистки \(repo) нет в кэше ~/.cache/huggingface — скачайте её (окно «Модели»)"])
+                "модель чистки \(repo) скачана, но в кэше ~/.cache/huggingface не нашлась (нет весов или токенизатора)"])
         }
         let t = Date()
         let c = try await LLMModelFactory.shared.loadContainer(from: dir, using: #huggingFaceTokenizerLoader())

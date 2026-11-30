@@ -40,6 +40,9 @@ final class ModelsStore: ObservableObject {
             let copy = m.engine == .whisper && m.repo != activeASR && FileManager.default.fileExists(atPath: Setup.ggmlPath(for: m.repo).path)
             var state: String, action: String?, key: String?
             if let progress { state = "Качается: \(progress)"; action = nil; key = nil }
+            else if m.repo == activeASR && !ctl.asrReady && !Catalog.onDisk(m.repo) {  // закачка не вышла — повторить кнопкой
+                state = "Активна · не скачана · ~\(Catalog.size(m.mb))"; action = "Скачать"; key = "dl:\(m.repo)"
+            }
             else if m.repo == activeASR { state = ctl.asrReady ? "Активна · загружена" : "Активна · загружается…"; action = nil; key = nil }
             else if m.engine == .apple { state = Catalog.appleInstalled == true ? "Встроена в macOS" : "Встроена в macOS · модель скачает система"; action = "Выбрать"; key = "act:\(m.repo)" }
             else if m.engine == .parakeet && m.repo == ParakeetEngine.ultra { state = st.cached ? "Скачана" : "Скачается при выборе · ~630 МБ"; action = "Выбрать"; key = "act:\(m.repo)" }
@@ -52,6 +55,7 @@ final class ModelsStore: ObservableObject {
             let cached = MLXConverter.cachedModel(repo: m.repo) != nil
             var state: String, action: String?, key: String?
             if let progress { state = "Качается: \(progress)"; action = nil; key = nil }
+            else if m.repo == activeLLM && !cached && m.available { state = "Активна · не скачана · ~\(Catalog.size(m.mb))"; action = "Скачать"; key = "dl:\(m.repo)" }
             else if m.repo == activeLLM { state = ctl.cleaner.loaded ? "Активна · в памяти" : ctl.cleaner.loading ? "Активна · загружается…" : "Активна · загрузится при первой чистке"; action = nil; key = nil }
             else if !m.available { state = cached ? "Скачана · пока недоступна" : "Пока недоступна"; action = nil; key = nil }
             else if cached { state = "Скачана"; action = "Выбрать"; key = "llm:\(m.repo)" }
@@ -154,10 +158,11 @@ struct CardView: View {
                 .padding(.top, 2)
             }
             Spacer(minLength: 8)
-            VStack(alignment: .trailing) {
+            VStack(alignment: .trailing, spacing: 8) {
                 if card.active {
                     Label("Активна", systemImage: "checkmark.circle.fill").font(.callout.weight(.medium)).foregroundStyle(.green)
-                } else if let a = card.action, let k = card.actionKey {
+                }
+                if let a = card.action, let k = card.actionKey {  // у активной — только «Скачать», если её нет на диске
                     Button { run(k) } label: {
                         Label(a, systemImage: a == "Скачать" ? "arrow.down.circle" : "checkmark.circle")
                     }

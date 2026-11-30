@@ -51,6 +51,7 @@ final class Controller {
     private var micClose: DispatchWorkItem?
     static let tapMax = 0.35  // сек: короче — «тап» (запись до второго тапа), дольше — push-to-talk
     private var loadingModel = false
+    private var modelRetryAt = Date.distantPast  // после неудачной загрузки модели — не дёргать сеть каждые 3 с
     private var askedPermissions = false
     private var lastPermLine = ""
     var onChange: () -> Void = {}
@@ -123,9 +124,13 @@ final class Controller {
     }
 
     private func loadModel() {
-        guard !loadingModel else { return }
-        loadingModel = true
         let repo = config.asrModel
+        if loadingModel {  // идёт закачка — ход виден в меню (сторож зовёт refresh раз в 3 с)
+            if let p = Downloader.shared.progress[repo] { set(.loading("качаю модель \(Catalog.name(repo)): \(p)")) }
+            return
+        }
+        guard Date() >= modelRetryAt else { return }  // не вышло — повтор не раньше чем через минуту (сеть, HF)
+        loadingModel = true
         if usesParakeet {
             set(.loading(repo == ParakeetEngine.ultra ? "готовлю Parakeet Ultra (первый раз качает ~630 МБ)" : "готовлю Fluid Speech Pro"))
             Task.detached {
@@ -133,10 +138,14 @@ final class Controller {
                     let p = try await ParakeetEngine.load(repo: repo)
                     let v = try? VAD(modelPath: Setup.vadModel.path)
                     log("Модель: \(repo) загружена (FluidAudio, нейроядро)")
-                    await MainActor.run { self.parakeet = p; self.vad = v; self.loadingModel = false; self.refresh() }
+                    await MainActor.run {
+                        self.loadingModel = false
+                        guard self.config.asrModel == repo else { self.refresh(); return }  // пока качали, выбрали другую
+                        self.parakeet = p; self.vad = v; self.refresh(); self.fetchLLMIfMissing()
+                    }
                 } catch {
                     log("Модель: \(error.localizedDescription)")
-                    await MainActor.run { self.loadingModel = false; self.set(.error(error.localizedDescription)) }
+                    await MainActor.run { self.modelFailed(error, repo: repo) }
                 }
             }
             return
@@ -149,34 +158,61 @@ final class Controller {
                 do {
                     log("Модель: встроенный распознаватель macOS — \(try await a.install())")
                     let v = try? VAD(modelPath: Setup.vadModel.path)
-                    await MainActor.run { self.appleAny = a; self.vad = v; self.loadingModel = false; self.refresh() }
+                    await MainActor.run { self.appleAny = a; self.vad = v; self.loadingModel = false; self.refresh(); self.fetchLLMIfMissing() }
                 } catch {
                     log("Модель: \(error.localizedDescription)")
-                    await MainActor.run { self.loadingModel = false; self.set(.error(error.localizedDescription)) }
+                    await MainActor.run { self.modelFailed(error, repo: repo) }
                 }
             }
             return
         }
-        set(.loading(Setup.fm.fileExists(atPath: Setup.ggmlPath(for: repo).path) ? "загружаю модель" : "перегоняю модель из кэша Python-версии"))
-        DispatchQueue.global(qos: .userInitiated).async {
+        set(.loading(Setup.fm.fileExists(atPath: Setup.ggmlPath(for: repo).path) ? "загружаю модель"
+                     : MLXConverter.cachedModel(repo: repo) != nil ? "перегоняю модель из кэша" : "качаю модель \(Catalog.name(repo))\(Catalog.sizeLabel(repo))"))
+        Task.detached(priority: .userInitiated) {
             do {
-                let path = try Setup.ensureModel(repo: repo)
+                let path = try await Setup.ensureModel(repo: repo)
                 let t = Date()
                 let e = try WhisperEngine(modelPath: path.path)
                 let v = try? VAD(modelPath: Setup.vadModel.path)
                 if v == nil { log("VAD: модель не загрузилась — распознаю без проверки речи") }
                 log(String(format: "Модель: %@ загружена за %.1f с", path.lastPathComponent, Date().timeIntervalSince(t)))
-                DispatchQueue.main.async {
-                    self.engine = e; self.vad = v; self.loadingModel = false; self.refresh()
-                    if self.config.enhance && !self.config.unloadLLM { self.preloadLLM() }
+                await MainActor.run {
+                    self.loadingModel = false
+                    guard self.config.asrModel == repo else { self.refresh(); return }  // пока качали, выбрали другую
+                    self.engine = e; self.vad = v; self.refresh()
+                    if self.config.enhance && !self.config.unloadLLM { self.preloadLLM() } else { self.fetchLLMIfMissing() }
                     if self.config.bool("only_my_voice", false) && self.voice.print != nil {
                         Task.detached { [voice = self.voice] in _ = try? await voice.ensureModel() }
                     }
                 }
             } catch {
                 log("Модель: \(error.localizedDescription)")
-                DispatchQueue.main.async { self.loadingModel = false; self.set(.error(error.localizedDescription)) }
+                await MainActor.run { self.modelFailed(error, repo: repo) }
             }
+        }
+    }
+
+    private func modelFailed(_ error: Error, repo: String) {
+        loadingModel = false
+        guard config.asrModel == repo else { refresh(); return }  // не вышла прежняя модель — новую грузить сразу
+        modelRetryAt = Date().addingTimeInterval(60)
+        set(.error(error.localizedDescription))
+    }
+
+    /// Повторить загрузку модели сейчас, не дожидаясь паузы после ошибки (модель докачали из окна «Модели»).
+    func retryModel() {
+        modelRetryAt = .distantPast
+        refresh()
+    }
+
+    /// Модели чистки нет на диске — скачать фоном (без загрузки в память: на 16 ГБ её грузит первая чистка).
+    func fetchLLMIfMissing() {
+        let repo = config.llmModel
+        guard config.enhance, MLXConverter.cachedModel(repo: repo) == nil, Downloader.shared.progress[repo] == nil,
+              Catalog.llm.first(where: { $0.repo == repo })?.available != false else { return }
+        log("Чистка: модели \(repo) нет на диске — качаю с Hugging Face фоном\(Catalog.sizeLabel(repo))")
+        Downloader.shared.download(repo) { err in
+            log("Чистка: \(repo) — " + (err.map { "не скачалась: \($0.localizedDescription)" } ?? "скачана"))
         }
     }
 
@@ -642,6 +678,11 @@ final class Controller {
                 preloadLLM()
                 return (raw, none)
             }
+            if MLXConverter.cachedModel(repo: config.llmModel) == nil {  // закачка — минуты: не держать вставку
+                log("  модели чистки ещё нет на диске — вставляю без чистки, качаю её фоном")
+                preloadLLM()
+                return (raw, none)
+            }
             do { try await cleaner.load(repo: config.llmModel) } catch {
                 log("Чистка: \(error.localizedDescription) — вставляю сырой"); return (raw, none)
             }
@@ -693,6 +734,7 @@ final class Controller {
         guard repo != config.asrModel || engine == nil else { return }
         log("Модели: выбрана \(repo)")
         config.set("asr_model", repo)
+        modelRetryAt = .distantPast
         disarm()
         engine = nil; appleAny = nil; parakeet = nil
         refresh()
@@ -1411,16 +1453,16 @@ if args.count > 1 && args[1].hasPrefix("--") {
     Setup.prepareDataDir()
     let cfg = Config(url: Setup.data.appendingPathComponent("config.json"))
     switch args[1] {
-    case "--convert":  // --convert [repo] — перегнать модель из кэша Python-версии
+    case "--convert":  // --convert [repo] — перегнать модель из кэша HF (нет в кэше — скачать)
         let repo = args.count > 2 ? args[2] : cfg.asrModel
-        do { print(try Setup.ensureModel(repo: repo).path) } catch { print("ошибка: \(error.localizedDescription)"); exit(1) }
+        do { print(try Setup.ensureModelBlocking(repo: repo).path) } catch { print("ошибка: \(error.localizedDescription)"); exit(1) }
     case "--transcribe":  // --transcribe manifest.json audioDir out.jsonl [dataDir] — путь приложения на корпусе
         struct Row: Decodable { let id: Int; let app: String }
         let dataDir = args.count > 5 ? URL(fileURLWithPath: args[5]) : Setup.data
         let rows = try! JSONDecoder().decode([Row].self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
         let profCfg = Config(url: dataDir.appendingPathComponent("config.json"))
         let terms = Terms(dataDir: dataDir)
-        let e = try! WhisperEngine(modelPath: Setup.ensureModel(repo: cfg.asrModel).path)
+        let e = try! WhisperEngine(modelPath: Setup.ensureModelBlocking(repo: cfg.asrModel).path)
         let vad = try? VAD(modelPath: Setup.vadModel.path)
         FileManager.default.createFile(atPath: args[4], contents: nil)
         let fh = try! FileHandle(forWritingTo: URL(fileURLWithPath: args[4]))

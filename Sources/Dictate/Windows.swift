@@ -86,6 +86,7 @@ extension AppDelegate {
             var button: String? = nil, act: String? = nil
             if Downloader.shared.progress[m.repo] != nil { }
             else if m.engine == .parakeet && m.repo == ParakeetEngine.pro && !st.cached && m.repo != active { button = "Скачать"; act = "dl:\(m.repo)" }
+            else if m.repo == active && !ctl.asrReady && !Catalog.onDisk(m.repo) { button = "Скачать"; act = "dl:\(m.repo)" }
             else if m.repo == active { button = "Папка"; act = "dir" }
             else if st.ready || st.cached { button = "Выбрать"; act = "act:\(m.repo)" }
             else { button = "Скачать"; act = "dl:\(m.repo)" }
@@ -105,7 +106,8 @@ extension AppDelegate {
         for m in Catalog.llm {
             let (txt, cached) = Catalog.llmStatus(m, active: activeLLM, loaded: ctl.cleaner.loaded)
             var button: String? = nil, act: String? = nil
-            if Downloader.shared.progress[m.repo] != nil || m.repo == activeLLM || m.repo.contains("GigaChat") { }  // GigaChat в Swift пока не грузится
+            if Downloader.shared.progress[m.repo] != nil || m.repo.contains("GigaChat") { }  // GigaChat в Swift пока не грузится
+            else if m.repo == activeLLM { if !cached { button = "Скачать"; act = "dl:\(m.repo)" } }
             else if cached { button = "Выбрать"; act = "llm:\(m.repo)" }
             else { button = "Скачать"; act = "dl:\(m.repo)" }
             llm.append(.init(label: m.name, value: "\(m.title)\n\(txt)", button: button, action: act))
@@ -155,6 +157,10 @@ extension AppDelegate {
             log("Модели: качаю \(repo)…")
             Downloader.shared.download(repo) { err in
                 log("Модели: \(repo) — " + (err.map { "не скачалась: \($0.localizedDescription)" } ?? "скачана"))
+                guard err == nil else { return }
+                // докачали выбранную модель — загрузить сразу, не ждать паузы после прошлой ошибки
+                if repo == self.ctl.config.asrModel { self.ctl.retryModel() }
+                else if repo == self.ctl.config.llmModel, self.ctl.config.enhance, !self.ctl.config.unloadLLM { self.ctl.preloadLLM() }
             }
         case let s where s.hasPrefix("rm:"):
             let repo = String(s.dropFirst(3))

@@ -12,7 +12,7 @@ final class ParakeetEngine: @unchecked Sendable {
 
     private init() {}
 
-    /// Загрузить: Ultra — FluidAudio качает сам в свой кэш; fluid-speech-pro — из кэша HF (контракт v3, у Joint
+    /// Загрузить: Ultra — FluidAudio качает сам в свой кэш; fluid-speech-pro — из кэша HF (нет там — качает) (контракт v3, у Joint
     /// другое имя файла — собираем папку ссылками под ожидаемые FluidAudio имена).
     static func load(repo: String) async throws -> ParakeetEngine {
         let e = ParakeetEngine()
@@ -20,6 +20,7 @@ final class ParakeetEngine: @unchecked Sendable {
         if repo == ultra {
             models = try await AsrModels.downloadAndLoad(version: .ultra)
         } else {
+            if MLXConverter.cachedSnapshot(repo: repo) == nil { try await Downloader.shared.fetch(repo) }
             guard let src = MLXConverter.cachedSnapshot(repo: repo) else {
                 throw NSError(domain: "Parakeet", code: 1, userInfo: [NSLocalizedDescriptionKey: "модели \(repo) нет в кэше — «Скачать» в окне «Модели»"])
             }

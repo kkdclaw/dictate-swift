@@ -4,7 +4,7 @@ import Foundation
 
 /// Каталог моделей и закачка из Hugging Face — как ROLES и окно «Модели» Python-версии.
 /// Модели качаются в тот же кэш ~/.cache/huggingface/hub (раскладка snapshots/<rev>), что у Python-версии,
-/// и перегоняются в ggml по кнопке «Выбрать».
+/// и перегоняются в ggml по кнопке «Выбрать». Выбранной модели нет на диске — она качается сама при загрузке.
 enum Catalog {
     struct Model {
         let repo: String; let mb: Int; let title: String; let engine: Engine; var name: String = ""
@@ -81,6 +81,24 @@ enum Catalog {
 
     static func size(_ mb: Int) -> String { mb >= 1000 ? String(format: "%.1f ГБ", Double(mb) / 1000).replacingOccurrences(of: ".", with: ",") : "\(mb) МБ" }
 
+    /// Модель есть на диске (или её качает движок сам) — грузить можно без закачки.
+    static func onDisk(_ repo: String) -> Bool {
+        if repo == AppleASR.repo || repo == ParakeetEngine.ultra { return true }  // macOS и FluidAudio качают сами
+        if repo == ParakeetEngine.pro { return MLXConverter.cachedSnapshot(repo: repo) != nil }
+        return FileManager.default.fileExists(atPath: Setup.ggmlPath(for: repo).path) || MLXConverter.cachedModel(repo: repo) != nil
+    }
+
+    /// Короткое имя для меню и журнала: «turbo», «Qwen3-4B»; нет в каталоге — хвост имени репо.
+    static func name(_ repo: String) -> String {
+        (allASR + llm).first { $0.repo == repo }?.name ?? String(repo.split(separator: "/").last ?? "")
+    }
+
+    /// Вес модели из каталога для подписей («~1,6 ГБ»); нет в каталоге — пусто.
+    static func sizeLabel(_ repo: String) -> String {
+        guard let m = (allASR + llm).first(where: { $0.repo == repo }), m.mb > 0 else { return "" }
+        return " (~\(size(m.mb)))"
+    }
+
     static func mb(_ url: URL) -> String {
         let n = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
         return n > 1_000_000_000 ? String(format: "%.1f ГБ", Double(n) / 1e9) : "\(n / 1_000_000) МБ"
@@ -88,31 +106,46 @@ enum Catalog {
 }
 
 /// Закачка репо HF в кэш (как snapshot_download): api/models/<repo> → список файлов → snapshots/<sha>/<файл>.
+/// Файлы копятся в models--<repo>/.dictate-partial/<sha> и переезжают в snapshots/ только целиком: прерванная
+/// закачка (выход, автообновление) не выглядит готовой моделью, а следующая докачивает недостающие файлы.
+/// Одну модель качает одна задача: второй вызов ждёт ту же (загрузка модели и кнопка «Скачать» не дублируют закачку).
 final class Downloader: @unchecked Sendable {
     static let shared = Downloader()
     private(set) var progress: [String: String] = [:]   // repo → «12 % (200 из 1600 МБ)»
+    private var tasks: [String: Task<Void, Error>] = [:]
     private let lock = NSLock()
 
+    /// Скачать фоном; done — на главном потоке.
     func download(_ repo: String, done: @escaping (Error?) -> Void) {
-        lock.lock()
-        guard progress[repo] == nil else { lock.unlock(); return }
-        progress[repo] = "начинаю…"
-        lock.unlock()
         Task.detached {
-            do {
-                try await self.run(repo)
-                self.set(repo, nil)
-                DispatchQueue.main.async { done(nil) }
-            } catch {
-                self.set(repo, nil)
-                DispatchQueue.main.async { done(error) }
-            }
+            do { try await self.fetch(repo); DispatchQueue.main.async { done(nil) } }
+            catch { DispatchQueue.main.async { done(error) } }
         }
     }
+
+    /// Скачать и дождаться; уже качается — дождаться той же закачки.
+    func fetch(_ repo: String) async throws {
+        try await join(repo).value
+    }
+
+    private func join(_ repo: String) -> Task<Void, Error> {
+        lock.lock(); defer { lock.unlock() }
+        if let t = tasks[repo] { return t }
+        progress[repo] = "начинаю…"
+        let t = Task.detached { [self] in
+            defer { finish(repo) }
+            try await run(repo)
+        }
+        tasks[repo] = t
+        return t
+    }
+
+    private func finish(_ repo: String) { lock.lock(); progress[repo] = nil; tasks[repo] = nil; lock.unlock() }
 
     private func set(_ repo: String, _ s: String?) { lock.lock(); progress[repo] = s; lock.unlock() }
 
     private func run(_ repo: String) async throws {
+        let fm = FileManager.default
         let api = URL(string: "https://huggingface.co/api/models/\(repo)")!
         let (data, _) = try await URLSession.shared.data(from: api)
         guard let info = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -121,11 +154,12 @@ final class Downloader: @unchecked Sendable {
         }
         let files = sib.compactMap { $0["rfilename"] as? String }
             .filter { !$0.hasPrefix(".") && !$0.hasPrefix("ct2_") && !$0.hasPrefix("examples/") && !$0.hasSuffix(".wav") && !$0.hasSuffix(".nemo") }
-        let root = FileManager.default.homeDirectoryForCurrentUser
+        let root = fm.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/huggingface/hub/models--" + repo.replacingOccurrences(of: "/", with: "--"))
         let snap = root.appendingPathComponent("snapshots/\(sha)")
-        try FileManager.default.createDirectory(at: snap, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("refs"), withIntermediateDirectories: true)
+        let part = root.appendingPathComponent(".dictate-partial/\(sha)")
+        try fm.createDirectory(at: part, withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent("refs"), withIntermediateDirectories: true)
         // размеры для прогресса
         var sizes: [String: Int64] = [:]
         for f in files {
@@ -138,9 +172,9 @@ final class Downloader: @unchecked Sendable {
         let total = max(1, sizes.values.reduce(0, +))
         var doneBytes: Int64 = 0
         for f in files {
-            let dst = snap.appendingPathComponent(f)
-            if FileManager.default.fileExists(atPath: dst.path) { doneBytes += sizes[f] ?? 0; continue }
-            try FileManager.default.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let dst = part.appendingPathComponent(f)
+            if fm.fileExists(atPath: dst.path) || fm.fileExists(atPath: snap.appendingPathComponent(f).path) { doneBytes += sizes[f] ?? 0; continue }
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
             let url = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(f)")!
             let base = doneBytes
             let delegate = ProgressDelegate { got in
@@ -151,9 +185,22 @@ final class Downloader: @unchecked Sendable {
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
                 throw NSError(domain: "HF", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(f): HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"])
             }
-            try FileManager.default.moveItem(at: tmp, to: dst)
+            try fm.moveItem(at: tmp, to: dst)
             doneBytes += sizes[f] ?? 0
         }
+        // всё скачано — в snapshots/ целиком (уже есть такой snapshot — доложить недостающие файлы)
+        if !fm.fileExists(atPath: snap.path) {
+            try fm.createDirectory(at: snap.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: part, to: snap)
+        } else {
+            for f in files where !fm.fileExists(atPath: snap.appendingPathComponent(f).path) {
+                try fm.createDirectory(at: snap.appendingPathComponent(f).deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: part.appendingPathComponent(f), to: snap.appendingPathComponent(f))
+            }
+            try? fm.removeItem(at: part)
+        }
+        let parts = root.appendingPathComponent(".dictate-partial")
+        if (try? fm.contentsOfDirectory(atPath: parts.path))?.isEmpty == true { try? fm.removeItem(at: parts) }
         try sha.write(to: root.appendingPathComponent("refs/main"), atomically: true, encoding: .utf8)
     }
 }
