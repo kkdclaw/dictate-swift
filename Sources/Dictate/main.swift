@@ -49,6 +49,9 @@ final class Controller {
     private var recMicDelay: Double?
     /// Отложенное закрытие микрофона после записи (тёплое окно mic_warm_sec).
     private var micClose: DispatchWorkItem?
+    /// Сторож потока во время записи (MicWatch) и сколько раз он пересоздал поток в этой записи.
+    private var micWatch: Timer?
+    private var micReopens = 0
     static let tapMax = 0.35  // сек: короче — «тап» (запись до второго тапа), дольше — push-to-talk
     private var loadingModel = false
     private var modelRetryAt = Date.distantPast  // после неудачной загрузки модели — не дёргать сеть каждые 3 с
@@ -394,6 +397,40 @@ final class Controller {
             hud.show(.wait)
         }
         set(.recording)
+        startMicWatch()
+    }
+
+    /// Во время записи раз в 0,25 с: поток «запущен», а отсчётов нет (или одни нули) — пересоздать его на новом
+    /// движке, не больше MicWatch.maxReopens раз. Таймер в .common — тикает и при открытом меню.
+    private func startMicWatch() {
+        micWatch?.invalidate()
+        micReopens = 0
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.micWatchTick() }
+        RunLoop.main.add(t, forMode: .common)
+        micWatch = t
+    }
+
+    private func stopMicWatch() {
+        micWatch?.invalidate(); micWatch = nil
+    }
+
+    private func micWatchTick() {
+        guard state == .recording, enrolling == nil else { stopMicWatch(); return }
+        let h = recorder.health
+        guard case .reopen(let why) = MicWatch.check(running: recorder.running, sinceSample: h.sinceSample,
+                                                     sinceOpen: h.sinceOpen, live: h.live, reopens: micReopens) else { return }
+        guard Recorder.hasInput else { return }  // входа нет вовсе — пересоздавать нечего, итог скажет остановка
+        micReopens += 1
+        log("Микрофон: \(why) — пересоздаю поток (\(micReopens)/\(MicWatch.maxReopens))")
+        do { try recorder.reopen(); log("Микрофон: \(recorder.deviceName)") } catch {
+            log("Микрофон: не переоткрылся — \(error.localizedDescription)")
+        }
+    }
+
+    /// Поток оказался мёртвым: тёплым не держать — следующее нажатие откроет новый движок.
+    private func dropMic() {
+        micClose?.cancel(); micClose = nil
+        if enrolling == nil { recorder.reset() }
     }
 
     private func release() {
@@ -409,6 +446,7 @@ final class Controller {
 
     private func cancelRecording(_ reason: String) {
         guard state == .recording else { return }
+        stopMicWatch()
         _ = recorder.end()
         waitLive = false
         releaseMic()
@@ -430,6 +468,7 @@ final class Controller {
 
     private func stopAndSubmit() {
         guard state == .recording else { return }
+        stopMicWatch()
         toggleMode = false
         let captured = recorder.end()
         let micDead = waitLive
@@ -437,14 +476,27 @@ final class Controller {
         releaseMic()
         set(.ready)
         let dur = Double(captured.count) / 16000
-        guard dur >= Controller.minDuration else { hud.hide(); return }
+        let hold = Date().timeIntervalSince(pressTime)
+        let reopenNote = micReopens > 0 ? ", поток пересоздан ×\(micReopens)" : ""
+        guard dur >= Controller.minDuration else {
+            // Короткое нажатие — случайное, молча. Держал, а звука нет — мёртвый поток: сказать и не держать его тёплым.
+            if MicWatch.lostAudio(hold: hold, captured: dur, minDuration: Controller.minDuration) {
+                log(String(format: "Диктовка: микрофон не дал звука за %.1f с (%@%@) — поток пересоздан, нажмите ещё раз",
+                           hold, recorder.deviceName, reopenNote))
+                dropMic()
+                sound("error")
+            }
+            hud.hide(); return
+        }
         if micDead {
-            log(String(format: "Диктовка: микрофон не успел включиться за %.1f с (%@) — говорить после звука начала; не ожил и дальше — проверьте вход",
-                       Date().timeIntervalSince(pressTime), recorder.deviceName))
+            log(String(format: "Диктовка: микрофон не успел включиться за %.1f с (%@%@) — говорить после звука начала; не ожил и дальше — проверьте вход",
+                       hold, recorder.deviceName, reopenNote))
+            dropMic()
             sound("error"); hud.hide()
             return
         }
-        let micNote = recMicDelay.map { String(format: " · микрофон через %.2f с", $0) } ?? ""
+        let micNote = (recMicDelay.map { String(format: " · микрофон через %.2f с", $0) } ?? "")
+            + (micReopens > 0 ? " · поток пересоздан ×\(micReopens)" : "")
         // Уровень — программно (MicGain): тихий микрофон подтягивается, пустым считается только мёртвый вход.
         // peak — пик того, что отдал микрофон, до усиления: он и идёт в журнал.
         let peak = MicGain.peak(captured)

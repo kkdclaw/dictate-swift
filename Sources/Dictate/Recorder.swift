@@ -28,6 +28,19 @@ final class Recorder {
     private var live = false
     /// Вход уже отдаёт звук (не нули с момента открытия).
     var isLive: Bool { lock.lock(); defer { lock.unlock() }; return live }
+    /// Для сторожа (MicWatch): когда открыт поток, когда начата запись, когда пришёл последний отсчёт записи.
+    private var openedAt = Date()
+    private var begunAt = Date()
+    private var lastSampleAt: Date?
+
+    struct Health { let sinceSample: Double; let sinceOpen: Double; let live: Bool }
+    /// Жив ли поток во время записи: секунд без отсчётов, секунд с открытия, был ли ненулевой звук.
+    var health: Health {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        let since = lastSampleAt ?? max(openedAt, begunAt)
+        return Health(sinceSample: now.timeIntervalSince(since), sinceOpen: now.timeIntervalSince(openedAt), live: live)
+    }
 
     /// Имя текущего входа; входа нет — «нет микрофона» (у Mac mini и Mac Studio своего микрофона нет).
     var deviceName: String {
@@ -81,6 +94,18 @@ final class Recorder {
         engineDevice = Recorder.defaultInputID()
     }
 
+    /// Закрыть поток и выбросить движок: следующее открытие — с чистого листа (поток оказался мёртвым).
+    func reset() {
+        stop()
+        renewEngine()
+    }
+
+    /// Пересоздать поток на ходу (сторож во время записи): накопленный звук и запись не трогаются.
+    func reopen() throws {
+        reset()
+        try start()
+    }
+
     /// Текущий вход по умолчанию (0 — не узнали).
     private static func defaultInputID() -> AudioObjectID {
         var id = AudioObjectID(0)
@@ -98,7 +123,7 @@ final class Recorder {
             throw NSError(domain: "Recorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "нет входного аудиоустройства"])
         }
         converter = AVAudioConverter(from: fmt, to: out)
-        lock.lock(); live = false; lock.unlock()
+        lock.lock(); live = false; openedAt = Date(); lastSampleAt = nil; lock.unlock()
         let engine = self.engine
         try ObjCCatch.run {
             input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { [weak self] buf, _ in self?.consume(buf) }
@@ -106,12 +131,14 @@ final class Recorder {
         }
         try engine.start()
         running = true
-        // смена входа во время работы потока (AirPods, док-станция): пересобрать поток
+        // смена входа или его формата во время работы потока (AirPods A2DP → HFP 24 кГц, док-станция): пересобрать
+        // поток на НОВОМ движке. Прежний помнит старый формат входа — id устройства тот же, а частота другая, — и,
+        // переоткрытый, стартует без ошибки, но звука не отдаёт («Format mismatch» только в системном журнале).
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
                                                           queue: .main) { [weak self] _ in
             guard let self else { return }
             log("Микрофон: конфигурация сменилась — переоткрываю поток")
-            self.stop()
+            self.reset()
             do { try self.start(); log("Микрофон: \(self.deviceName)") } catch {
                 log("Микрофон: не переоткрылся — \(error.localizedDescription)")
             }
@@ -154,13 +181,13 @@ final class Recorder {
         let chunk = UnsafeBufferPointer(start: ch[0], count: n)
         var peak: Float = 0, sq: Float = 0
         for v in chunk { peak = max(peak, abs(v)); sq += v * v }
-        lock.lock(); samples.append(contentsOf: chunk); level = peak; lock.unlock()
+        lock.lock(); samples.append(contentsOf: chunk); level = peak; if n > 0 { lastSampleAt = Date() }; lock.unlock()
         let rms = n > 0 ? (sq / Float(n)).squareRoot() : 0
         if let onLevel { DispatchQueue.main.async { onLevel(rms) } }
     }
 
     func begin() {
-        lock.lock(); samples.removeAll(keepingCapacity: true); recording = true; lock.unlock()
+        lock.lock(); samples.removeAll(keepingCapacity: true); recording = true; begunAt = Date(); lastSampleAt = nil; lock.unlock()
         converter?.reset()
     }
 
